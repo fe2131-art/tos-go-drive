@@ -1,0 +1,147 @@
+# ============================================================
+# Go-Drive v0.18.2 (#875, wave100)
+# - Upstream image devld/go-drive:v0.18.2 (Hub tag verified
+#   2026-12-18 by Worker A: amd64 81,082,313 B
+#   sha256:e65ed123e7a5... / arm64 76,380,928 B
+#   sha256:54a3be4ba3e1..., manifest
+#   sha256:bb5077bb0ad0e53f...; v0.18.2 is the latest stable
+#   release, no version switch. The scout's amd64 digest
+#   (bb5077bb0ad0...) was the manifest digest, corrected here).
+#   MIT with a NOTICE carve-out (server/webdav = BSD-3-Clause,
+#   drive/mega/internal/gomega = MIT; see upstream-LICENSE.txt
+#   and the .lang Licence section).
+# - Single container, one published port: the web UI (8089
+#   inside the container) at http://<NAS>:19478/. File
+#   management server (Go + Vue): local files plus optional
+#   FTP/SFTP/WebDAV/S3/OneDrive/Google Drive/MEGA drives the
+#   user configures. This package mounts only local files; no
+#   cloud drive is configured. ffmpeg + libvips are bundled
+#   in the image (thumbnails). No external database: SQLite
+#   by default.
+# - Data layout (upstream README + Dockerfiles + Go source,
+#   tag v0.18.2 raw, verified 2026-12-18): WORKDIR /app,
+#   config at /app/config.yml (ENTRYPOINT ["/app/go-drive",
+#   "-c", "/app/config.yml"]), data-dir ./data -> /app/data
+#   (SQLite data.db, sessions, thumbnails, temp files,
+#   encryption.key; common/config.go). The data dir defaults
+#   to the RELATIVE path './data', so the wrapper pins the
+#   working directory to /app explicitly (the image WORKDIR
+#   is /app; boot check run 1 proved a foreign CWD kills
+#   startup with 'mkdir ./data: permission denied'). The image
+#   creates /app/data at build time. config.yml is never written
+#   back at runtime (raw grep: no write path).
+# - Auth (upstream README + storage/db_migrations.go:112 +
+#   server/auth/auth.go + server/api_admin_users.go, tag
+#   v0.18.2 raw, verified 2026-12-18): the upstream default
+#   account is admin / 123456, seeded by the first DB
+#   migration (bcrypt hash), with NO upstream forced-change
+#   flow. This package rotates it at first boot: the wrapper
+#   below generates a random password, starts the server in
+#   the background, logs in with the default credentials
+#   (POST /auth/identity/callback -> {"token": ...}). NOTE: with the
+#   default config (api-path: ""), the API group has NO /api prefix
+#   (common/config.go: DefaultAPIPath = ""); boot check run 2 proved
+#   GET /api/config -> 404, routes are at root.
+#   and changes the password (PUT /admin/users/admin
+#   with the Authorization token; storage/users.go re-hashes
+#   with bcrypt). The generated password is saved 600 to
+#   /app/data/.go-drive-password; the default stops working
+#   after the first boot. If rotation fails, the wrapper
+#   warns in the log and the user must change the password
+#   in the web UI immediately. The password itself is never
+#   written to the log.
+# - Non-root (upstream Dockerfiles, tag v0.18.2 raw): neither
+#   docker/Dockerfile nor docker/release.Dockerfile sets
+#   USER, so the image default is root. The entrypoint is a
+#   direct binary exec with no entrypoint script and no
+#   chown, so user: 1000:1000 only needs /app/data writable
+#   (the TOS installer chowns the appdata volume to the
+#   compose user) and /app/config.yml readable. No /proc or
+#   /sys dependency (main.go only waits on SIGINT/SIGTERM).
+#   Thumbnail shell commands need /bin/sh, present in the
+#   alpine image. TO CONFIRM at boot check: the wrapper runs
+#   as uid 1000, the password rotation works end to end,
+#   GET / returns 200, and no write outside /app/data
+#   occurs.
+# - Healthcheck: the image ships no health endpoint and no
+#   curl; BusyBox wget is present (alpine default). GET /
+#   returns 200 with the single-page app (server/web_files.go,
+#   NoRoute static delivery), so the probe is wget --spider
+#   on GET / (the dynacat pattern, proxy vars unset).
+# - External communication (source-tree grep at tag v0.18.2,
+#   verified 2026-12-18): NO telemetry, usage statistics,
+#   analytics or automatic update check; no version check
+#   against GitHub. External HTTP only inside user-configured
+#   drive connections (OneDrive/Google Drive OAuth, S3, MEGA,
+#   FTP/SFTP/WebDAV, user script drives). Office/Google Docs
+#   previewers are commented-out optional settings (default
+#   off). Frontend fetches are relative paths only.
+# - No secrets are set in environment on purpose: no
+#   password, no token, no cloud-drive credential.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: devld/go-drive:v0.18.2
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - TZ=Etc/UTC
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__:/app/data
+    ports:
+      - "19478:8089"
+    user: "1000:1000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        # The server resolves its data dir as a RELATIVE path ('./data',
+        # common/config.go). The image WORKDIR is /app, so in the
+        # container this is /app/data, but never rely on the launcher's
+        # working directory: pin it explicitly.
+        cd /app
+        PW_FILE=/app/data/.go-drive-password
+        if [ ! -s "$PW_FILE" ]; then
+          NEW_PW=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          /app/go-drive -c /app/config.yml &
+          SERVER_PID=$!
+          for i in $(seq 1 60); do
+            if wget -q -O /dev/null http://127.0.0.1:8089/config 2>/dev/null; then break; fi
+            sleep 1
+          done
+          TOKEN=$(wget -qO- --header='Content-Type: application/json' --post-data='{"username":"admin","password":"123456"}' http://127.0.0.1:8089/auth/identity/callback 2>/dev/null | grep -o '"token":"[^"]*"' | cut -d'"' -f4 || true)
+          if [ -n "$TOKEN" ]; then
+            BODY="{\"username\":\"admin\",\"password\":\"$NEW_PW\"}"
+            LEN=${#BODY}
+            RESP=$(printf 'PUT /admin/users/admin HTTP/1.1\r\nHost: 127.0.0.1:8089\r\nAuthorization: %s\r\nContent-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' "$TOKEN" "$LEN" "$BODY" | nc -w 5 127.0.0.1 8089 2>/dev/null | head -1 || true)
+            case "$RESP" in
+              *' 200 '*)
+                printf '%s' "$NEW_PW" > "$PW_FILE"
+                chmod 600 "$PW_FILE"
+                echo "go-drive: default admin password rotated; generated password saved in /app/data/.go-drive-password"
+                ;;
+              *)
+                echo "go-drive: WARNING: password rotation failed ($RESP); default admin/123456 may still be active - change it in the web UI immediately" >&2
+                ;;
+            esac
+          else
+            echo "go-drive: WARNING: default login failed; password not rotated (already changed, or server not ready)" >&2
+          fi
+          kill "$SERVER_PID" 2>/dev/null || true
+          wait "$SERVER_PID" 2>/dev/null || true
+        fi
+        exec /app/go-drive -c /app/config.yml
+    healthcheck:
+      test: ["CMD-SHELL", "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY wget --no-verbose -Y off --tries=1 --spider http://127.0.0.1:8089/ || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19478
+    protocol: http
